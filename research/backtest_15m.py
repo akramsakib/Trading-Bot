@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproduce a simple closed-bar, next-open backtest of the current bot.
+"""Reproduce a legacy closed-bar, next-open rule-reference backtest.
 
 Input: CSV with datetime,open,high,low,close columns, ascending 15-minute bars.
 Assumes prices are midpoints and a constant full spread in USD/oz. See output
@@ -7,7 +7,6 @@ and research report for execution assumptions and limitations.
 """
 import argparse
 import csv
-import importlib.util
 import json
 import math
 import statistics
@@ -17,10 +16,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('gold_signal_bot', ROOT / 'signal.py')
-bot = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = bot
-spec.loader.exec_module(bot)
+sys.path.insert(0, str(ROOT))
+from goldbot import engine as bot
+
 # Fix the documented defaults so environment variables cannot change the test.
 bot.MIN_CONF, bot.ATR_SL, bot.ATR_TP = 4, 1.5, 2.0
 

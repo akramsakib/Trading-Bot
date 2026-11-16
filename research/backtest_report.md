@@ -1,10 +1,11 @@
-# XAU/USD 15-minute signal backtest
+# Legacy XAU/USD 15-minute rule-reference backtest
 
-Run on 2026-11-11 with `MIN_CONF=4`, `ATR_SL=1.5` and `ATR_TP=2.0`.
-The results were re-run after the candle-safety changes and were unchanged.
-The historical simulation already used completed bars and does not exercise
-the live-fetch freshness checks. This is a research simulation, not evidence
-that the bot is profitable or a recommendation to trade.
+Run on 2026-11-11 with `MIN_CONF=4`, `ATR_SL=1.5` and `ATR_TP=2.0`, before the
+redesigned Kimi prompt and candle-pattern analysis. It evaluates the older
+deterministic reference rules only; it is not a backtest of Kimi or the current
+AI decision flow. The historical simulation used completed bars and does not
+exercise live-fetch freshness checks. This is not evidence of profitability or
+a recommendation to trade.
 
 ## Data
 

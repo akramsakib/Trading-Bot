@@ -7,8 +7,8 @@ from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-import kimi_brain as ai
-from test_signal import bot
+from goldbot import kimi_brain as ai
+from test_engine import bot
 
 
 def answer(action='BUY', reason='The short trend is rising.'):
@@ -36,6 +36,12 @@ class KimiTests(unittest.TestCase):
                              100 + i/100, 102 + i/100, 99 + i/100, 101 + i/100)
                      for i in range(300)]
         self.info = bot.analyse(self.bars)
+
+    def test_prompt_evaluates_playbooks_independently(self):
+        prompt = ai.system_prompt(5, 16, 1.0)
+        self.assertIn('do NOT require two strategies to agree', prompt)
+        self.assertIn('coherent playbook can be enough', prompt)
+        self.assertIn('Low ATR percentile and a low-liquidity session are caution flags', prompt)
 
     @patch.dict(os.environ, {'MOONSHOT_API_KEY': 'test-secret'})
     @patch.object(ai.requests, 'post')
@@ -95,7 +101,7 @@ class KimiTests(unittest.TestCase):
         decision = {'action': 'BUY', 'reason': 'Trend.', 'strategy': 'trend_pullback', 'hold_minutes': 12}
         result = bot.format_ai_message(self.info, decision)
         self.assertIn('— BUY', result)
-        self.assertIn('Rule reference: STAND ASIDE', result)
+        self.assertNotIn('Rule baseline:', result)
         # Levels are calculated locally from ATR, never taken from the AI.
         self.assertIn(f"Stop {self.info['price'] - bot.ATR_SL * self.info['atr']:.2f}", result)
         self.assertIn(f"Target {self.info['price'] + bot.ATR_TP * self.info['atr']:.2f}", result)
@@ -109,6 +115,15 @@ class KimiTests(unittest.TestCase):
                                                                     'strategy': None,
                                                                     'hold_minutes': None}))
 
+    def test_kimi_stand_aside_message_shows_decision_context(self):
+        result = bot.format_ai_message(self.info, {
+            'action': 'STAND ASIDE', 'reason': 'No coherent trigger on this candle.',
+            'strategy': 'none', 'hold_minutes': None})
+        self.assertIn('— STAND ASIDE', result)
+        self.assertIn('Kimi reason: No coherent trigger', result)
+        self.assertIn('Candle patterns:', result)
+        self.assertIn('Local playbooks (* = heuristic candidate; scores are not probabilities):', result)
+
     def test_scalp_message_shows_session_cost_and_horizon(self):
         result = bot.format_ai_message(self.info, {'action': 'BUY', 'reason': 'Trend.',
                                                    'strategy': 'breakout', 'hold_minutes': 9})
@@ -117,6 +132,8 @@ class KimiTests(unittest.TestCase):
         self.assertIn('ADX', result)
         self.assertIn('Net R:R', result)
         self.assertIn('spread', result)
+        self.assertIn('Candle patterns:', result)
+        self.assertIn('Local playbooks (* = heuristic candidate; scores are not probabilities):', result)
         self.assertNotIn('nan', result.lower().replace('stand', ''))
 
     def test_cost_gate_blocks_a_spread_dominated_scalp(self):
@@ -166,7 +183,7 @@ class ScalpPlanAndCostTests(unittest.TestCase):
         for key in ('ema9', 'ema200', 'rsi7', 'macd', 'macd_hist', 'bb_up', 'bb_lo',
                     'stoch_k', 'adx', 'cci', 'williams_r', 'atr_percentile'):
             self.assertIn(key, self.info)
-        for key in ('session', 'candle_shapes', 'levels', 'strategies', 'plans'):
+        for key in ('session', 'candle_shapes', 'candlestick_patterns', 'levels', 'strategies', 'plans'):
             self.assertIn(key, self.info)
         self.assertEqual(len(self.info['strategies']), 5)
         for item in self.info['strategies']:
@@ -174,15 +191,26 @@ class ScalpPlanAndCostTests(unittest.TestCase):
             self.assertIn(item['name'], ('trend_pullback', 'breakout', 'mean_reversion',
                                          'momentum_macd', 'range_fade'))
             self.assertIsInstance(item['score'], int)
+            self.assertLessEqual(item['score'], 5)
+            self.assertEqual(item['triggered'], item['direction'] != 'none' and item['score'] >= 3)
         # Every value handed to the AI must be JSON-serialisable (no NaN/inf).
-        json.dumps(bot.kimi_brain.build_snapshot(self.bars, self.info, 'XAU/USD'),
-                   allow_nan=False)
+        snapshot = bot.kimi_brain.build_snapshot(self.bars, self.info, 'XAU/USD')
+        self.assertIn('candlestick_patterns_on_latest_bars', snapshot)
+        self.assertNotIn('rule_based_reference', snapshot)
+        json.dumps(snapshot, allow_nan=False)
 
-    def test_candle_shape_and_swing_levels(self):
+    def test_candle_shape_patterns_and_swing_levels(self):
         bar = bot.Bar('2026-01-01 00:00:00', 100, 103, 99, 102)
         shape = bot.candle_shape(bar)
         self.assertEqual(shape['dir'], 'up')
         self.assertAlmostEqual(shape['body'] + shape['upper_wick'] + shape['lower_wick'], 1.0, places=2)
+        engulfing = [bot.Bar('2026-01-01 00:00:00', 100, 101, 96, 97),
+                     bot.Bar('2026-01-01 00:15:00', 97, 103, 96, 102)]
+        patterns = bot.candlestick_patterns(engulfing)
+        self.assertIn({'name': 'bullish_engulfing', 'direction': 'BUY'}, patterns)
+        inside = [bot.Bar('2026-01-01 00:00:00', 100, 105, 95, 102),
+                  bot.Bar('2026-01-01 00:15:00', 102, 104, 97, 103)]
+        self.assertIn({'name': 'inside_bar', 'direction': 'neutral'}, bot.candlestick_patterns(inside))
         levels = bot.swing_levels(self.bars, len(self.bars) - 1)
         self.assertTrue(all(lvl['kind'] in ('high', 'low') for lvl in levels))
 
@@ -203,7 +231,7 @@ class ScalpPlanAndCostTests(unittest.TestCase):
     def test_main_fail_closed(self, decide, send):
         with patch.object(bot, 'fetch_bars', return_value=self.bars):
             self.assertEqual(bot.main(), 1)
-        self.assertIn('STAND ASIDE', send.call_args.args[0])
+        self.assertIn('NO SIGNAL (KIMI UNAVAILABLE)', send.call_args.args[0])
         self.assertNotIn('— BUY', send.call_args.args[0])
 
     @patch.object(bot, 'SPREAD_USD', 0.0)
@@ -224,7 +252,9 @@ class ScalpPlanAndCostTests(unittest.TestCase):
         with patch.object(bot, 'fetch_bars', return_value=self.bars):
             self.assertEqual(bot.main(), 0)
         text = send.call_args.args[0]
-        self.assertIn('STAND ASIDE', text)
+        self.assertIn('NO TRADE (COST FILTER)', text)
+        self.assertIn('Kimi chose BUY', text)
+        self.assertIn('Kimi reason: Trend.', text)
         self.assertNotIn('— BUY', text)
         self.assertIn('Net R:R', text)
 
@@ -234,7 +264,7 @@ class ScalpPlanAndCostTests(unittest.TestCase):
         self.bars[-1].dt = (datetime.now(timezone.utc) - timedelta(minutes=46)).strftime('%Y-%m-%d %H:%M:%S')
         with patch.object(bot, 'fetch_bars', return_value=self.bars):
             self.assertEqual(bot.main(), 1)
-        self.assertIn('STAND ASIDE', send.call_args.args[0])
+        self.assertIn('NO SIGNAL (STALE DATA)', send.call_args.args[0])
 
     # ------------------------------------------------------------------ #
     # Kimi request/response handling

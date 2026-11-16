@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-from test_signal import bot
+from test_engine import bot
 
 
 class PipelineTest(unittest.TestCase):
@@ -40,7 +40,8 @@ class PipelineTest(unittest.TestCase):
                 self.assertNotIn('test-data-key', json.dumps(snapshot))
                 # The scalp context the AI is asked to reason about.
                 for group in ('trend', 'momentum', 'volatility', 'levels', 'session',
-                              'cost_and_plan', 'local_strategy_scores'):
+                              'cost_and_plan', 'local_strategy_scores',
+                              'candlestick_patterns_on_latest_bars'):
                     self.assertIn(group, snapshot)
                 self.assertEqual(len(snapshot['local_strategy_scores']), 5)
                 self.assertIn('plan_if_buy', snapshot['cost_and_plan'])
@@ -53,7 +54,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(url, 'https://api.telegram.org/bottest-telegram-token/sendMessage')
             text = kwargs['json']['text']
             self.assertIn('— SELL', text)
-            self.assertIn('AI decision: kimi-k2.6', text)
+            self.assertIn('Kimi model: kimi-k2.6', text)
             self.assertIn('Stop ', text)
             self.assertIn('Net R:R', text)
             self.assertIn('Playbook: breakout', text)

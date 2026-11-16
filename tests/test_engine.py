@@ -1,16 +1,10 @@
-import importlib.util
 import math
 import os
-import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest.mock import Mock, patch
 
-spec = importlib.util.spec_from_file_location('gold_bot', Path(__file__).resolve().parents[1] / 'signal.py')
-bot = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = bot
-spec.loader.exec_module(bot)
+from goldbot import engine as bot
 
 
 class CandleTests(unittest.TestCase):
@@ -82,7 +76,7 @@ class AnalysisTests(unittest.TestCase):
     @patch.object(bot, 'fetch_bars', side_effect=bot.StaleDataError('old data'))
     def test_stale_data_sends_stand_aside(self, fetch, send):
         self.assertEqual(bot.main(), 0)
-        self.assertIn('STAND ASIDE', send.call_args.args[0])
+        self.assertIn('NO SIGNAL (STALE DATA)', send.call_args.args[0])
         self.assertNotIn('BUY', send.call_args.args[0])
 
     @patch.object(bot.requests, 'post')

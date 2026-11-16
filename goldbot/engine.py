@@ -1,23 +1,7 @@
+"""Gold (XAU/USD) signal engine: market data, strategy analysis and orchestration.
+
+This module only produces informational alerts; it never places or manages trades.
 """
-signal.py — Gold (XAU/USD) 15-minute analysis bot.
-
-Runs every 15 minutes from GitHub Actions. Fetches the 15-min candles,
-computes the indicators, scores confluence, and sends you ONE Telegram
-message per run — an analysis update, with an explicit BUY/SELL/STAND ASIDE.
-
-Kimi selects the action; code validates the answer and calculates ATR levels.
-An AI decision is not deterministic or evidence of profitability.
-
-Environment variables (set as GitHub Actions secrets):
-    MOONSHOT_API_KEY      required  - Kimi global API key
-    TWELVE_DATA_API_KEY   required  - free from https://twelvedata.com
-    TELEGRAM_BOT_TOKEN    required  - from @BotFather
-    TELEGRAM_CHAT_ID      required  - your numeric chat id
-    MIN_CONF              optional  - confluence (1-5) needed to call a signal,
-                                      default 4
-    SYMBOL                optional  - default XAU/USD
-"""
-
 from __future__ import annotations
 
 import math
@@ -28,13 +12,13 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
-import kimi_brain
+from . import kimi_brain
 
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
 
-SYMBOL = os.environ.get("SYMBOL", "XAU/USD")
+SYMBOL = (os.environ.get("SYMBOL") or "XAU/USD").strip() or "XAU/USD"
 INTERVAL = "15min"
 OUTPUT_SIZE = 301          # retain up to 300 closed bars after excluding a live candle
 BAR_DURATION = timedelta(minutes=15)
@@ -372,6 +356,80 @@ def candle_shape(bar: Bar) -> dict:
     }
 
 
+def candlestick_patterns(bars: list[Bar]) -> list[dict]:
+    """Label a small set of recent, fully closed candle patterns.
+
+    Pattern labels are contextual observations, never standalone trade signals.
+    The current candle is compared only with earlier closed candles.
+    """
+    if not bars:
+        return []
+
+    current = bars[-1]
+    shape = candle_shape(current)
+    result: list[dict] = []
+
+    def add(name: str, direction: str = "neutral") -> None:
+        result.append({"name": name, "direction": direction})
+
+    span = current.h - current.l
+    body = abs(current.c - current.o)
+    close_pos = (current.c - current.l) / span if span > 0 else 0.5
+
+    if span > 0 and body / span <= 0.10:
+        add("doji")
+
+    if len(bars) >= 2:
+        previous = bars[-2]
+        prev_up = previous.c > previous.o
+        prev_down = previous.c < previous.o
+        cur_up = current.c > current.o
+        cur_down = current.c < current.o
+        if prev_down and cur_up and current.o <= previous.c and current.c >= previous.o:
+            add("bullish_engulfing", "BUY")
+        if prev_up and cur_down and current.o >= previous.c and current.c <= previous.o:
+            add("bearish_engulfing", "SELL")
+
+        if current.h < previous.h and current.l > previous.l:
+            add("inside_bar")
+        elif current.h > previous.h and current.l < previous.l:
+            add("outside_bar", "BUY" if cur_up else "SELL" if cur_down else "neutral")
+
+        if span > 0 and body > 0:
+            if shape["lower_wick"] >= 0.50 and shape["upper_wick"] <= 0.18 and close_pos >= 0.65:
+                add("bullish_rejection", "BUY")
+            if shape["upper_wick"] >= 0.50 and shape["lower_wick"] <= 0.18 and close_pos <= 0.35:
+                add("bearish_rejection", "SELL")
+            if body / span >= 0.75 and cur_up:
+                add("strong_bullish_close", "BUY")
+            if body / span >= 0.75 and cur_down:
+                add("strong_bearish_close", "SELL")
+
+    if len(bars) >= 3:
+        first, middle, last = bars[-3:]
+        first_body = abs(first.c - first.o)
+        middle_body = abs(middle.c - middle.o)
+        if first.c < first.o and last.c > last.o and first_body > 0 and middle.h > middle.l:
+            if (middle_body <= 0.45 * first_body and
+                    last.c >= (first.o + first.c) / 2 and last.c > middle.c):
+                add("morning_star", "BUY")
+        if first.c > first.o and last.c < last.o and first_body > 0 and middle.h > middle.l:
+            if (middle_body <= 0.45 * first_body and
+                    last.c <= (first.o + first.c) / 2 and last.c < middle.c):
+                add("evening_star", "SELL")
+
+    # Keep the payload compact and stable; duplicates are possible when a bar
+    # satisfies both a broad and a specific shape definition.
+    unique = []
+    seen = set()
+    for pattern in result:
+        key = (pattern["name"], pattern["direction"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(pattern)
+    return unique[:6]
+
+
 def swing_levels(bars: list[Bar], i: int, lookback: int = 80, left: int = 2, right: int = 2) -> list[dict]:
     """Recent fractal pivots, i.e. the obvious support/resistance a scalp trades against."""
     out = []
@@ -483,11 +541,12 @@ def scalp_plan(price: float, atr_value: float, side: int, spread: float | None =
     }
 
 
-def score_strategies(bars: list[Bar], ind: dict) -> list[dict]:
-    """Five classic short-term playbooks, scored locally.
+def score_strategies(bars: list[Bar], ind: dict, patterns: list[dict] | None = None) -> list[dict]:
+    """Score five distinct playbooks from live closed candles and indicators.
 
-    These are mechanical readings of the same candles, not evidence of an edge;
-    they exist so the AI sees the setups spelled out instead of guessing.
+    Scores are heuristic setup evidence, not probabilities. Each playbook is
+    evaluated on its own trigger so a setup does not need unrelated strategies
+    to agree before it is shown to Kimi.
     """
     i, price, a = len(bars) - 1, ind["price"], ind["atr"]
     e9, e20, e50 = ind["ema9"], ind["ema20"], ind["ema50"]
@@ -499,11 +558,22 @@ def score_strategies(bars: list[Bar], ind: dict) -> list[dict]:
     atr_pctile = ind["atr_percentile"]
     last = bars[i]
     shape = candle_shape(last)
+    patterns = candlestick_patterns(bars) if patterns is None else patterns
+    pattern_names = [item["name"] for item in patterns]
+    pattern_directions = {item["direction"] for item in patterns}
     out: list[dict] = []
 
+    def pattern_agrees(direction: int) -> bool:
+        wanted = "BUY" if direction > 0 else "SELL"
+        return wanted in pattern_directions
+
     def add(name, direction, score, note):
-        out.append({"name": name, "direction": "BUY" if direction > 0 else "SELL" if direction < 0 else "none",
-                    "score": int(score), "note": note})
+        score = max(0, min(5, int(score)))
+        out.append({"name": name,
+                    "direction": "BUY" if direction > 0 else "SELL" if direction < 0 else "none",
+                    "score": score,
+                    "triggered": bool(direction and score >= 3),
+                    "note": note})
 
     # 1. Trend pullback continuation
     if e20 > e50 and e9 > e20:
@@ -516,11 +586,12 @@ def score_strategies(bars: list[Bar], ind: dict) -> list[dict]:
     touched = any(min(bars[j].l, bars[j].h) <= e20 <= max(bars[j].l, bars[j].h) for j in (i - 1, i - 2))
     score = 0
     if direction:
-        score = 1 + (near or touched) + (adx_v >= 20) + \
-            ((r7 < 45 and direction > 0) or (r7 > 55 and direction < 0)) + \
-            ((hist > 0) if direction > 0 else (hist < 0))
+        pullback = (r7 < 48 if direction > 0 else r7 > 52)
+        momentum = (hist > 0 or r14 > 50) if direction > 0 else (hist < 0 or r14 < 50)
+        score = 1 + bool(near or touched) + (adx_v >= 18) + bool(pullback or momentum) + pattern_agrees(direction)
+    pattern_note = f"; candle {','.join(pattern_names)}" if pattern_names else ""
     add("trend_pullback", direction, score,
-        f"{why}; price {'at' if near else 'away from'} EMA20, ADX {adx_v:.0f}")
+        f"{why}; price {'near' if near or touched else 'away from'} EMA20, ADX {adx_v:.0f}{pattern_note}")
 
     # 2. Breakout of the 20-bar range
     if price > ind["hi20"]:
@@ -542,20 +613,22 @@ def score_strategies(bars: list[Bar], ind: dict) -> list[dict]:
         f"{'high' if direction > 0 else 'low' if direction < 0 else 'range'}, ATR {atr_pctile or 0:.0f}th pct")
 
     # 3. Mean reversion at a Bollinger extreme
-    if pctb is not None and pctb >= 0.98 and r7 >= 70:
+    if pctb is not None and pctb >= 0.95 and r7 >= 65:
         direction = -1
-    elif pctb is not None and pctb <= 0.02 and r7 <= 30:
+    elif pctb is not None and pctb <= 0.05 and r7 <= 35:
         direction = 1
     else:
         direction = 0
-    rejection = (shape["upper_wick"] >= 0.35) if direction < 0 else (shape["lower_wick"] >= 0.35)
-    extended = abs(price - e20) >= 1.5 * a
+    wick_rejection = ((shape["upper_wick"] >= 0.30) if direction < 0
+                      else (shape["lower_wick"] >= 0.30))
+    rejection = bool(direction and (wick_rejection or pattern_agrees(direction)))
+    extended = abs(price - e20) >= 1.25 * a
     score = 0
     if direction:
         score = 2 + rejection + extended + (adx_v < 30)
     label = f"%B {pctb:.2f}" if pctb is not None else "%B n/a"
     add("mean_reversion", direction, score,
-        f"{label}, RSI7 {r7:.0f}, {'rejection wick' if rejection else 'no rejection wick'}")
+        f"{label}, RSI7 {r7:.0f}, {'rejection evidence' if rejection else 'waiting for rejection'}")
 
     # 4. MACD momentum shift
     flips = [ind[f"macd_hist_{n}_ago"] for n in (1, 2)]
@@ -583,10 +656,11 @@ def score_strategies(bars: list[Bar], ind: dict) -> list[dict]:
         pos = (price - ind["lo20"]) / span if span > 0 else 0.5
         direction = -1 if pos >= 0.85 else 1 if pos <= 0.15 else 0
         if direction:
-            score = 1 + (adx_v < 15) + ((k >= 80) if direction < 0 else (k <= 20)) + \
-                ((ind["cci"] >= 100) if direction < 0 else (ind["cci"] <= -100))
+            oscillator_extreme = (k >= 75 or ind["cci"] >= 80) if direction < 0 else (k <= 25 or ind["cci"] <= -80)
+            score = 1 + (adx_v < 18) + oscillator_extreme + pattern_agrees(direction)
             add("range_fade", direction, score,
-                f"ADX {adx_v:.0f} (chop), price at {pos * 100:.0f}% of the 20-bar range")
+                f"ADX {adx_v:.0f}, price at {pos * 100:.0f}% of the 20-bar range; "
+                f"{'reversal candle' if pattern_agrees(direction) else 'candle confirmation optional'}")
         else:
             add("range_fade", 0, 0, f"ADX {adx_v:.0f} (chop), mid-range — no fade")
     else:
@@ -672,7 +746,8 @@ def analyse(bars: list[Bar]) -> dict:
 
     conf = len(reasons)
     signal = side if conf >= MIN_CONF and a > 0 else 0
-    strategies = score_strategies(bars, ind) if a > 0 else []
+    patterns = candlestick_patterns(bars)
+    strategies = score_strategies(bars, ind, patterns) if a > 0 else []
     plans = {"BUY": scalp_plan(price, a, 1), "SELL": scalp_plan(price, a, -1)} if a > 0 else {}
     plan = plans.get("BUY" if signal > 0 else "SELL") if signal else None
     now = datetime.now(timezone.utc)
@@ -694,6 +769,7 @@ def analyse(bars: list[Bar]) -> dict:
         "atr_percentile": ind["atr_percentile"],
         "session": session(now),
         "candle_shapes": [candle_shape(b) for b in bars[-4:]],
+        "candlestick_patterns": patterns,
         "levels": levels,
         "nearest_resistance": nearest_level(levels, price, "above"),
         "nearest_support": nearest_level(levels, price, "below"),
@@ -775,7 +851,7 @@ def format_ai_message(s: dict, decision: dict) -> str:
     icon = {"BUY": "🟢", "SELL": "🔴"}.get(action, "⚪")
     lines = [
         f"{icon} GOLD {SYMBOL} — {action} · scalp {s['hold_min']}–{s['hold_max']}m",
-        f"AI decision: {kimi_brain.current_model()}",
+        f"Kimi model: {kimi_brain.current_model()}",
         f"15m bar start: {s['bar_time']} UTC (closed)",
     ]
     if action in ("BUY", "SELL"):
@@ -802,12 +878,17 @@ def format_ai_message(s: dict, decision: dict) -> str:
     ]
     if decision.get("strategy"):
         lines.append(f"Playbook: {decision['strategy']}")
-    top = [x for x in (s.get("strategies") or []) if x["score"] >= 3][:2]
-    if top:
-        lines.append("Local read: " + "; ".join(f"{x['name']} {x['direction']} {x['score']}/5" for x in top))
+    patterns = s.get("candlestick_patterns") or []
+    lines.append("Candle patterns: " + ("; ".join(
+        f"{p['name']} ({p['direction']})" if p['direction'] != "neutral" else p['name']
+        for p in patterns[:4]) if patterns else "none detected"))
+    strategies = s.get("strategies") or []
+    if strategies:
+        lines.append("Local playbooks (* = heuristic candidate; scores are not probabilities): " + "; ".join(
+            f"{x['name']} {x['direction']} {x['score']}/5" + ("*" if x.get("triggered") else "")
+            for x in strategies))
     lines += [
-        f"AI reason: {decision['reason']}",
-        f"Rule reference: {s['action']} ({s['confidence']}/5 checks)",
+        f"Kimi reason: {decision['reason']}",
         "",
         "⚠️ Experimental AI monitor, not advice. Costs are assumptions, not measurements.",
     ]
@@ -815,10 +896,15 @@ def format_ai_message(s: dict, decision: dict) -> str:
 
 
 def format_cost_blocked_message(s: dict, decision: dict, plan: dict) -> str:
-    """The setup exists, but the spread eats the scalp: a deliberate no-trade."""
-    return "\n".join([
-        f"⚪ GOLD {SYMBOL} — STAND ASIDE · scalp {s['hold_min']}–{s['hold_max']}m",
-        f"AI wanted {decision['action']}, but the costs do not fit the horizon.",
+    """Show a local risk veto separately from Kimi's directional verdict."""
+    lines = [
+        f"⚪ GOLD {SYMBOL} — NO TRADE (COST FILTER) · scalp {s['hold_min']}–{s['hold_max']}m",
+        f"Kimi chose {decision['action']}, but the local cost gate rejected it.",
+        f"Kimi reason: {decision['reason']}",
+    ]
+    if decision.get("strategy"):
+        lines.append(f"Playbook: {decision['strategy']}")
+    lines.extend([
         f"15m bar start: {s['bar_time']} UTC (closed)",
         "",
         f"ATR {fmt(s['atr'])} · target {fmt(plan['target_usd'])} · risk {fmt(plan['risk_usd'])}",
@@ -828,6 +914,7 @@ def format_cost_blocked_message(s: dict, decision: dict, plan: dict) -> str:
         "Wait for more volatility, a tighter spread, or a longer hold window.",
         "⚠️ Experimental AI monitor, not advice. No proven edge.",
     ])
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- #
@@ -873,9 +960,9 @@ def main() -> int:
         try:
             bars = fetch_bars()
         except StaleDataError as e:
-            # Market closures and stale feeds must never produce BUY/SELL.
-            print(f"  STAND ASIDE: {e}")
-            ok = send_telegram(f"⚪ {SYMBOL} — STAND ASIDE\n{e}. No signal generated.")
+            # Market closures and stale feeds must never produce a trade signal.
+            print(f"  NO SIGNAL (stale data): {e}")
+            ok = send_telegram(f"⚪ {SYMBOL} — NO SIGNAL (STALE DATA)\n{e}. Kimi was not called.")
             return 0 if ok else 1
         s = analyse(bars)
         lower_tf = fetch_lower_tf()
@@ -901,24 +988,38 @@ def main() -> int:
                 raise kimi_brain.AIError("market data became stale while waiting for AI")
         except kimi_brain.AIError as e:
             print(f"[ERROR] {e}", file=sys.stderr)
-            # The cause is safe to show: AIError never carries keys, URLs or
-            # provider payloads, and it is the only way to diagnose a run
-            # without opening the Actions log.
-            send_telegram(f"⚪ {SYMBOL} — STAND ASIDE\n"
-                          f"AI unavailable or invalid; no trading signal generated.\n"
-                          f"Cause: {fmt_cause(e)}")
+            # Keep infrastructure/data failures distinct from Kimi's actual
+            # STAND ASIDE verdict so a diagnostic alert is never mislabelled.
+            detail = str(e).lower()
+            if "stale" in detail:
+                status = "STALE DATA"
+                explanation = "The candle aged out while Kimi was responding; its verdict was discarded."
+            elif "indicator" in detail or "atr is zero" in detail:
+                status = "ANALYSIS ERROR"
+                explanation = "Local chart data failed validation; Kimi was not asked to decide."
+            elif "risk levels" in detail:
+                status = "RISK PLAN ERROR"
+                explanation = "A safe local reference plan could not be calculated; no directional alert was sent."
+            else:
+                status = "KIMI UNAVAILABLE"
+                explanation = "Kimi did not return a usable decision; this is not its chart verdict."
+            send_telegram(f"⚪ {SYMBOL} — NO SIGNAL ({status})\n"
+                          f"{explanation}\nCause: {fmt_cause(e)}")
             return 1
 
         strategy = decision.get("strategy") or "-"
+        local_read = ",".join(f"{x['name']}:{x['direction']}:{x['score']}"
+                               for x in s.get("strategies", [])) or "none"
+        pattern_read = ",".join(x["name"] for x in s.get("candlestick_patterns", [])) or "none"
         print(f"  bar={s['bar_time']} price={s['price']:.2f} adx={fmt(s['adx'], '.0f')} "
-              f"atr={s['atr']:.2f} rule_conf={s['confidence']}/5 "
-              f"ai_action={decision['action']} playbook={strategy} "
+              f"atr={s['atr']:.2f} ai_action={decision['action']} playbook={strategy} "
+              f"local=[{local_read}] patterns=[{pattern_read}] "
               f"m5={'yes' if lower_tf else 'no'}")
 
         # Cost gate: a scalp whose target cannot beat the spread inside the hold
         # window is a no-trade, not a signal.
         if plan is not None and not plan["passes_cost_gate"]:
-            print(f"  STAND ASIDE: net R:R {plan['net_rr']:.2f} < {s['min_net_rr']:.2f} "
+            print(f"  NO TRADE (cost filter): net R:R {plan['net_rr']:.2f} < {s['min_net_rr']:.2f} "
                   f"after a {s['spread']:.2f} spread on ATR {s['atr']:.2f}")
             ok = send_telegram(format_cost_blocked_message(s, decision, plan))
             print("  ✅ sent" if ok else "  ⚠️ not sent (see above)")

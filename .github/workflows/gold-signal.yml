@@ -34,7 +34,8 @@ jobs:
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          MIN_CONF: "4"
+          SYMBOL: ${{ vars.SYMBOL }}
+          MIN_CONF: "4" # rule-reference display only; Kimi is not gated by this
           # --- Scalp profile (see README). Empty values fall back to defaults. ---
           HOLD_MIN: ${{ vars.HOLD_MIN }}          # default 5 minutes
           HOLD_MAX: ${{ vars.HOLD_MAX }}          # default 16 minutes
@@ -50,4 +51,4 @@ jobs:
           KIMI_THINKING: ${{ vars.KIMI_THINKING }}
           # Prints sanitised Kimi diagnostics (status, finish_reason, token use).
           KIMI_DEBUG: "1"
-        run: python signal.py
+        run: python -m goldbot

@@ -26,42 +26,52 @@ MAX_REASON_CHARS = 280
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 90
 
-SYSTEM_PROMPT = """You are a cautious XAU/USD scalper reading a 15-minute chart, with an optional
-5-minute confirmation chart. A position is held {hold_min}-{hold_max} minutes and must be
-flat by the end of that window.
+SYSTEM_PROMPT = """You are the final chart analyst for an informational XAU/USD scalp alert.
+Use the closed 15-minute chart and optional 5-minute timing context. Any position
+would be held {hold_min}-{hold_max} minutes; the alert is not an order.
 
-You receive only closed candles, indicators, a volatility and cost plan, and
-locally computed strategy scores. You have no live quote, no order book, no
-spread feed, no news and no account. The spread is an assumption, not a
-measurement.
+You have candle OHLC, named candle-pattern observations, indicators, five
+strategy-specific local scores, session context, and locally calculated risk
+plans. You have no live quote, order book, measured spread, news feed, or account.
+The displayed spread is an assumption, not a quote.
 
-Decide BUY, SELL or STAND ASIDE, applying all of the following:
+HOW TO SELECT A SETUP
+- Compare the five playbooks as separate ways to trade different regimes:
+  trend_pullback, breakout, mean_reversion, momentum_macd, and range_fade.
+- Scores are heuristic evidence on a 0-5 scale, not probabilities. A single
+  coherent playbook can be enough; do NOT require two strategies to agree and
+  do NOT require every indicator to align. These indicators are correlated.
+- A score of 4-5 is a strong candidate. A score of 3 can qualify when the
+  trigger is visible in the candles and at least one independent piece of
+  evidence supports it. Below 3 is not a candidate by itself.
+- First identify the market regime, then judge a setup using the criteria for
+  that playbook. ADX below 20 weakens a breakout/trend continuation; it does not
+  invalidate a range fade or a reversal. High ADX is not a universal veto on a
+  well-supported pullback. RSI/Stochastic/CCI/Williams %R should be weighed as
+  a group, not counted as four independent confirmations.
+- Candle patterns support or weaken a setup; no candle name alone is a signal.
+  Use the actual OHLC sequence and closing location, not just the label.
+- Low ATR percentile and a low-liquidity session are caution flags, not automatic
+  vetoes. Judge whether the locally calculated target, spread and hold horizon
+  are compatible. Never pretend a target is guaranteed to be reached.
+- Respect the local cost plan: if its net reward:risk is below {min_rr}, or its
+  `passes_cost_gate` is false, choose STAND ASIDE. The local plan is arithmetic,
+  not a prediction.
+DECISION
+Choose BUY or SELL when the best valid setup has a clear trigger and is not
+materially contradicted by stronger evidence. Choose STAND ASIDE when there is
+no qualifying setup, the leading directions are genuinely conflicted, required
+market data is missing, or the cost plan fails. Do not invent trades to increase
+signal frequency, but do not reject a coherent single-playbook setup merely
+because unrelated indicators or other playbooks disagree.
 
-1. TREND: respect the EMA9/20/50/200 stack and ADX. ADX below 20 means the
-   market is ranging: do not chase breakouts there, and be wary of trend entries.
-2. MOMENTUM: RSI(7), RSI(14), MACD histogram, Stochastic, CCI and Williams %R
-   should agree with the direction. Divergence means the move is late.
-3. LOCATION: only trade at a level - support/resistance, a Bollinger extreme,
-   the 20-bar range edge, or a swing pivot. Mid-range entries are poor scalps.
-4. VOLATILITY: the target must be reachable inside the hold window. Compare
-   target_vs_expected in the plan; above 1.0 the target needs more time than a
-   {hold_max}-minute scalp has. Low ATR percentile means there is nothing to capture.
-5. COST: net_rr is reward:risk after the assumed spread. If net_rr is below
-   {min_rr}, or the spread dominates a small ATR, STAND ASIDE.
-6. CONFIRMATION: prefer setups where at least two local strategies agree on
-   direction, or one scores 4+/5 with a clear confirming candle.
-7. SESSION: thin liquidity makes scalps unreliable. Be stricter when liquidity
-   is low or the market is closed.
-8. Most candles are not trades. If the evidence is mixed, contradicted or
-   missing, STAND ASIDE.
-
-Return only a JSON object with exactly these string/integer fields:
-"action": exactly BUY, SELL or STAND ASIDE
-"reason": one concise explanation of at most 280 characters naming the decisive evidence
-"strategy": the playbook that best fits - trend_pullback, breakout, mean_reversion,
-            momentum_macd, range_fade, or none
-"hold_minutes": integer minutes you expect to hold, between {hold_min} and {hold_max}
-Never claim a win probability or guaranteed profit. No extra fields."""
+Think through the evidence privately. Return only a JSON object with exactly:
+"action": BUY, SELL, or STAND ASIDE
+"reason": at most 280 characters; name the leading evidence and, for STAND ASIDE,
+          the decisive missing condition or conflict
+"strategy": trend_pullback, breakout, mean_reversion, momentum_macd, range_fade, or none
+"hold_minutes": integer from {hold_min} to {hold_max}
+Never claim a win probability, certainty, or guaranteed profit. No extra fields."""
 
 
 def system_prompt(hold_min: int, hold_max: int, min_net_rr: float) -> str:
@@ -339,6 +349,7 @@ def build_snapshot(bars, a: dict, symbol: str, lower_tf=None) -> dict:
             for b in bars[-40:]
         ],
         'last_4_candle_shapes': a.get('candle_shapes', [])[-4:],
+        'candlestick_patterns_on_latest_bars': a.get('candlestick_patterns', []),
         'trend': {
             'price': _num(a.get('price')),
             'ema9': _num(ind.get('ema9')), 'ema20': _num(ind.get('ema20')),
@@ -383,9 +394,6 @@ def build_snapshot(bars, a: dict, symbol: str, lower_tf=None) -> dict:
             'plan_if_sell': _plan(plans.get('SELL')),
         },
         'local_strategy_scores': a.get('strategies', []),
-        'rule_based_reference': {'action': a.get('action'),
-                                 'confluence_checks_passed': a.get('confidence'),
-                                 'checks_passed': a.get('reasons', [])},
         **({'lower_timeframe_5min': lower_tf} if lower_tf else {}),
     }
 
