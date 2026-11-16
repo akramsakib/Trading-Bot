@@ -37,11 +37,15 @@ class KimiTests(unittest.TestCase):
                      for i in range(300)]
         self.info = bot.analyse(self.bars)
 
-    def test_prompt_evaluates_playbooks_independently(self):
+    def test_prompt_evaluates_skills_as_evidence_and_keeps_kimi_in_charge(self):
         prompt = ai.system_prompt(5, 16, 1.0)
-        self.assertIn('do NOT require two strategies to agree', prompt)
-        self.assertIn('coherent playbook can be enough', prompt)
-        self.assertIn('Low ATR percentile and a low-liquidity session are caution flags', prompt)
+        self.assertIn('You are Kimi, the final chart analyst', prompt)
+        self.assertIn('S20/S23 false_break_liquidity_sweep', prompt)
+        self.assertIn('Local skill scores count rough', prompt)
+        self.assertIn('not probabilities, independent confirmations', prompt)
+        self.assertIn('Missing news, volume or direct H4/D1 information is unknown', prompt)
+        self.assertIn('demand multiple strategies to agree', prompt)
+        self.assertIn('low session liquidity is a caution, not an automatic veto', prompt)
 
     @patch.dict(os.environ, {'MOONSHOT_API_KEY': 'test-secret'})
     @patch.object(ai.requests, 'post')
@@ -123,6 +127,7 @@ class KimiTests(unittest.TestCase):
         self.assertIn('Kimi reason: No coherent trigger', result)
         self.assertIn('Candle patterns:', result)
         self.assertIn('Local playbooks (* = heuristic candidate; scores are not probabilities):', result)
+        self.assertIn('Archive-inspired skills', result)
 
     def test_scalp_message_shows_session_cost_and_horizon(self):
         result = bot.format_ai_message(self.info, {'action': 'BUY', 'reason': 'Trend.',
@@ -134,6 +139,7 @@ class KimiTests(unittest.TestCase):
         self.assertIn('spread', result)
         self.assertIn('Candle patterns:', result)
         self.assertIn('Local playbooks (* = heuristic candidate; scores are not probabilities):', result)
+        self.assertIn('Archive-inspired skills', result)
         self.assertNotIn('nan', result.lower().replace('stand', ''))
 
     def test_cost_gate_blocks_a_spread_dominated_scalp(self):
@@ -183,7 +189,8 @@ class ScalpPlanAndCostTests(unittest.TestCase):
         for key in ('ema9', 'ema200', 'rsi7', 'macd', 'macd_hist', 'bb_up', 'bb_lo',
                     'stoch_k', 'adx', 'cci', 'williams_r', 'atr_percentile'):
             self.assertIn(key, self.info)
-        for key in ('session', 'candle_shapes', 'candlestick_patterns', 'levels', 'strategies', 'plans'):
+        for key in ('session', 'candle_shapes', 'candlestick_patterns', 'candlestick_quality',
+                    'higher_timeframe_context', 'playbook_skills', 'levels', 'strategies', 'plans'):
             self.assertIn(key, self.info)
         self.assertEqual(len(self.info['strategies']), 5)
         for item in self.info['strategies']:
@@ -193,9 +200,22 @@ class ScalpPlanAndCostTests(unittest.TestCase):
             self.assertIsInstance(item['score'], int)
             self.assertLessEqual(item['score'], 5)
             self.assertEqual(item['triggered'], item['direction'] != 'none' and item['score'] >= 3)
+        skills = self.info['playbook_skills']
+        self.assertEqual({item['id'] for item in skills},
+                         {'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S9', 'S20/S23', 'S24'})
+        for skill in skills:
+            self.assertIn(skill['direction'], ('BUY', 'SELL', 'none'))
+            self.assertGreaterEqual(skill['score'], 0)
+            self.assertLessEqual(skill['score'], skill['score_out_of'])
+            self.assertIn('checks', skill)
+            self.assertIsInstance(skill['checklist_complete'], bool)
         # Every value handed to the AI must be JSON-serialisable (no NaN/inf).
         snapshot = bot.kimi_brain.build_snapshot(self.bars, self.info, 'XAU/USD')
         self.assertIn('candlestick_patterns_on_latest_bars', snapshot)
+        self.assertIn('candlestick_quality_checks', snapshot)
+        self.assertIn('higher_timeframe_h1_context', snapshot)
+        self.assertIn('archive_playbook_skills', snapshot)
+        self.assertEqual(len(snapshot['archive_playbook_skills']), 9)
         self.assertNotIn('rule_based_reference', snapshot)
         json.dumps(snapshot, allow_nan=False)
 
@@ -208,6 +228,8 @@ class ScalpPlanAndCostTests(unittest.TestCase):
                      bot.Bar('2026-01-01 00:15:00', 97, 103, 96, 102)]
         patterns = bot.candlestick_patterns(engulfing)
         self.assertIn({'name': 'bullish_engulfing', 'direction': 'BUY'}, patterns)
+        hammer = [bot.Bar('2026-01-01 00:00:00', 102, 104, 96, 103)]
+        self.assertIn({'name': 'hammer_takuri', 'direction': 'BUY'}, bot.candlestick_patterns(hammer))
         inside = [bot.Bar('2026-01-01 00:00:00', 100, 105, 95, 102),
                   bot.Bar('2026-01-01 00:15:00', 102, 104, 97, 103)]
         self.assertIn({'name': 'inside_bar', 'direction': 'neutral'}, bot.candlestick_patterns(inside))
@@ -381,10 +403,10 @@ class ScalpPlanAndCostTests(unittest.TestCase):
     def test_optional_fields_are_kept_when_valid(self, post):
         post.return_value = Mock(ok=True, status_code=200, json=Mock(return_value={
             'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(
-                {'action': 'BUY', 'reason': 'Trend.', 'strategy': 'breakout',
+                {'action': 'BUY', 'reason': 'Trend.', 'strategy': 'S23 liquidity_sweep',
                  'hold_minutes': 11, 'confidence': 0.7})}}]}))
         decision = ai.decide(self.bars, self.info, 'XAU/USD')
-        self.assertEqual(decision['strategy'], 'breakout')
+        self.assertEqual(decision['strategy'], 'S23 liquidity_sweep')
         self.assertEqual(decision['hold_minutes'], 11)
         self.assertNotIn('confidence', decision)
 

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from . import kimi_brain
+from .playbook import candlestick_quality_context, score_playbook_skills
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -357,10 +358,10 @@ def candle_shape(bar: Bar) -> dict:
 
 
 def candlestick_patterns(bars: list[Bar]) -> list[dict]:
-    """Label a small set of recent, fully closed candle patterns.
+    """Label selected archive-playbook patterns on fully closed candles.
 
-    Pattern labels are contextual observations, never standalone trade signals.
-    The current candle is compared only with earlier closed candles.
+    Names are observations for Kimi, not standalone signals. Reversal context,
+    level location and the locally calculated risk plan still need separate review.
     """
     if not bars:
         return []
@@ -375,21 +376,33 @@ def candlestick_patterns(bars: list[Bar]) -> list[dict]:
     span = current.h - current.l
     body = abs(current.c - current.o)
     close_pos = (current.c - current.l) / span if span > 0 else 0.5
+    cur_up, cur_down = current.c > current.o, current.c < current.o
 
-    if span > 0 and body / span <= 0.10:
-        add("doji")
+    # Single-candle shapes. Their names do not establish a prior trend.
+    if span > 0:
+        if body / span <= 0.10:
+            add("doji")
+        if body > 0 and shape["lower_wick"] >= 0.58 and shape["upper_wick"] <= 0.15 and close_pos >= 0.60:
+            add("hammer_takuri", "BUY")
+        if body > 0 and shape["upper_wick"] >= 0.58 and shape["lower_wick"] <= 0.15 and close_pos <= 0.40:
+            add("shooting_star", "SELL")
+        if body / span <= 0.10 and shape["lower_wick"] >= 0.60 and shape["upper_wick"] <= 0.10:
+            add("dragonfly_doji", "BUY")
+        if body / span <= 0.10 and shape["upper_wick"] >= 0.60 and shape["lower_wick"] <= 0.10:
+            add("gravestone_doji", "SELL")
+        if body / span >= 0.85:
+            add("marubozu", "BUY" if cur_up else "SELL" if cur_down else "neutral")
 
     if len(bars) >= 2:
         previous = bars[-2]
-        prev_up = previous.c > previous.o
-        prev_down = previous.c < previous.o
-        cur_up = current.c > current.o
-        cur_down = current.c < current.o
+        prev_up, prev_down = previous.c > previous.o, previous.c < previous.o
+        prev_body_mid = (previous.o + previous.c) / 2
+        prev_body_high, prev_body_low = max(previous.o, previous.c), min(previous.o, previous.c)
+
         if prev_down and cur_up and current.o <= previous.c and current.c >= previous.o:
             add("bullish_engulfing", "BUY")
         if prev_up and cur_down and current.o >= previous.c and current.c <= previous.o:
             add("bearish_engulfing", "SELL")
-
         if current.h < previous.h and current.l > previous.l:
             add("inside_bar")
         elif current.h > previous.h and current.l < previous.l:
@@ -405,21 +418,39 @@ def candlestick_patterns(bars: list[Bar]) -> list[dict]:
             if body / span >= 0.75 and cur_down:
                 add("strong_bearish_close", "SELL")
 
+        # Gap-free versions are used for liquid intraday gold/FX candles.
+        if prev_down and cur_up and current.c > prev_body_mid and current.c < previous.o:
+            add("piercing_line", "BUY")
+        if prev_up and cur_down and current.c < prev_body_mid and current.c > previous.o:
+            add("dark_cloud_cover", "SELL")
+        tol = 0.10 * min(max(previous.h - previous.l, 1e-9), max(span, 1e-9))
+        if prev_down and cur_up and abs(current.l - previous.l) <= tol:
+            add("tweezer_bottom", "BUY")
+        if prev_up and cur_down and abs(current.h - previous.h) <= tol:
+            add("tweezer_top", "SELL")
+        if prev_down and cur_up and body < abs(previous.c - previous.o) and prev_body_low <= min(current.o, current.c) and max(current.o, current.c) <= prev_body_high:
+            add("bullish_harami", "BUY")
+        if prev_up and cur_down and body < abs(previous.c - previous.o) and prev_body_low <= min(current.o, current.c) and max(current.o, current.c) <= prev_body_high:
+            add("bearish_harami", "SELL")
+
     if len(bars) >= 3:
         first, middle, last = bars[-3:]
         first_body = abs(first.c - first.o)
         middle_body = abs(middle.c - middle.o)
         if first.c < first.o and last.c > last.o and first_body > 0 and middle.h > middle.l:
-            if (middle_body <= 0.45 * first_body and
-                    last.c >= (first.o + first.c) / 2 and last.c > middle.c):
+            if middle_body <= 0.45 * first_body and last.c >= (first.o + first.c) / 2 and last.c > middle.c:
                 add("morning_star", "BUY")
         if first.c > first.o and last.c < last.o and first_body > 0 and middle.h > middle.l:
-            if (middle_body <= 0.45 * first_body and
-                    last.c <= (first.o + first.c) / 2 and last.c < middle.c):
+            if middle_body <= 0.45 * first_body and last.c <= (first.o + first.c) / 2 and last.c < middle.c:
                 add("evening_star", "SELL")
+        seq = [first, middle, last]
+        ratios = [abs(b.c - b.o) / max(b.h - b.l, 1e-9) for b in seq]
+        if all(b.c > b.o for b in seq) and all(r >= 0.55 for r in ratios) and first.c < middle.c < last.c:
+            add("three_white_soldiers", "BUY")
+        if all(b.c < b.o for b in seq) and all(r >= 0.55 for r in ratios) and first.c > middle.c > last.c:
+            add("three_black_crows", "SELL")
 
-    # Keep the payload compact and stable; duplicates are possible when a bar
-    # satisfies both a broad and a specific shape definition.
+    # Preserve distinct observations without allowing an unbounded prompt.
     unique = []
     seen = set()
     for pattern in result:
@@ -427,7 +458,7 @@ def candlestick_patterns(bars: list[Bar]) -> list[dict]:
         if key not in seen:
             seen.add(key)
             unique.append(pattern)
-    return unique[:6]
+    return unique[:12]
 
 
 def swing_levels(bars: list[Bar], i: int, lookback: int = 80, left: int = 2, right: int = 2) -> list[dict]:
@@ -441,7 +472,8 @@ def swing_levels(bars: list[Bar], i: int, lookback: int = 80, left: int = 2, rig
             out.append({"kind": "high", "price": bars[j].h, "bars_ago": i - j})
         if bars[j].l == min(window_l):
             out.append({"kind": "low", "price": bars[j].l, "bars_ago": i - j})
-    return sorted(out, key=lambda lvl: lvl["bars_ago"])[-6:]
+    # Lower bars_ago means the pivot is newer; keep the nearest-time swings.
+    return sorted(out, key=lambda lvl: lvl["bars_ago"])[:6]
 
 
 def nearest_level(levels: list[dict], price: float, kind: str) -> float | None:
@@ -487,6 +519,83 @@ def summarise_lower_tf(bars: list[Bar]) -> dict:
         "rsi7": round(rsi(closes, 7)[i], 1),
         "last_3_closes": [round(b.c, 2) for b in bars[-3:]],
         "last_3_candles": [candle_shape(b) for b in bars[-3:]],
+    }
+
+
+def aggregate_15m_to_h1(bars: list[Bar]) -> list[Bar]:
+    """Build only complete H1 bars from four contiguous, already-closed M15 bars.
+
+    This adds higher-timeframe structure without another provider request or
+    substituting static data. Partial hours and any hour with a missing quarter
+    are discarded.
+    """
+    groups: dict[datetime, list[tuple[datetime, Bar]]] = {}
+    for bar in bars:
+        try:
+            dt = datetime.fromisoformat(bar.dt.replace("Z", "+00:00"))
+            dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if dt.minute not in (0, 15, 30, 45) or dt.second != 0 or dt.microsecond != 0:
+            continue
+        hour = dt.replace(minute=0, second=0, microsecond=0)
+        groups.setdefault(hour, []).append((dt, bar))
+
+    out = []
+    quarter = timedelta(minutes=15)
+    for hour in sorted(groups):
+        rows = sorted(groups[hour], key=lambda item: item[0])
+        expected = [hour + quarter * i for i in range(4)]
+        if [dt for dt, _ in rows] != expected:
+            continue
+        members = [bar for _, bar in rows]
+        out.append(Bar(hour.strftime("%Y-%m-%d %H:%M:%S"), members[0].o,
+                       max(b.h for b in members), min(b.l for b in members), members[-1].c))
+    return out
+
+
+def summarise_higher_timeframe(bars: list[Bar]) -> dict:
+    """Summarise complete H1 bars aggregated from the live M15 feed."""
+    if len(bars) < 50:
+        return {
+            "available": False,
+            "interval": "1h",
+            "source": "aggregated from live closed 15-minute candles",
+            "bars": len(bars),
+            "reason": "need at least 50 complete hourly bars for context",
+        }
+
+    closes = [b.c for b in bars]
+    e20, e50 = ema(closes, 20)[-1], ema(closes, 50)[-1]
+    h1_atr = atr(bars, 14)[-1]
+    highs, lows = [], []
+    for j in range(2, len(bars) - 2):
+        window = bars[j - 2:j + 3]
+        if bars[j].h == max(b.h for b in window):
+            highs.append(bars[j].h)
+        if bars[j].l == min(b.l for b in window):
+            lows.append(bars[j].l)
+    structure = "mixed"
+    if len(highs) >= 2 and len(lows) >= 2:
+        if highs[-1] > highs[-2] and lows[-1] > lows[-2]:
+            structure = "up"
+        elif highs[-1] < highs[-2] and lows[-1] < lows[-2]:
+            structure = "down"
+    ema_bias = "up" if e20 > e50 else "down" if e20 < e50 else "mixed"
+    return {
+        "available": True,
+        "interval": "1h",
+        "source": "aggregated from four complete live closed 15-minute candles",
+        "bars": len(bars),
+        "last_bar_start": bars[-1].dt,
+        "trend": structure,
+        "ema_bias": ema_bias,
+        "ema20": safe_num(e20),
+        "ema50": safe_num(e50),
+        "atr": safe_num(h1_atr),
+        "recent_swing_highs": [safe_num(x) for x in highs[-2:]],
+        "recent_swing_lows": [safe_num(x) for x in lows[-2:]],
+        "limitations": "Short H1 history derived from M15; no direct H4/D1 feed.",
     }
 
 
@@ -687,7 +796,8 @@ def analyse(bars: list[Bar]) -> dict:
     price = bars[i].c
     prev = bars[i - 1].c
     e9, e20, e50, e200 = (ema(closes, p)[i] for p in (9, 20, 50, 200))
-    r, r7 = rsi(closes, 14)[i], rsi(closes, 7)[i]
+    rsi14_series, rsi7_series = rsi(closes, 14), rsi(closes, 7)
+    r, r7 = rsi14_series[i], rsi7_series[i]
     a = atr(bars, 14)[i]
     atr_series = atr(bars, 14)
     hi20 = max(b.h for b in bars[i - 20:i])
@@ -702,7 +812,7 @@ def analyse(bars: list[Bar]) -> dict:
     ind = {
         "price": price,
         "ema9": e9, "ema20": e20, "ema50": e50, "ema200": e200,
-        "rsi14": r, "rsi7": r7,
+        "rsi14": r, "rsi7": r7, "rsi14_series": rsi14_series,
         "atr": a, "atr_percentile": percentile_rank(atr_series, a) or 0.0,
         "atr_pct_of_price": 100 * a / price if price else float("nan"),
         "hi20": hi20, "lo20": lo20,
@@ -711,7 +821,7 @@ def analyse(bars: list[Bar]) -> dict:
         "bb_mid": bb_mid[i], "bb_up": bb_up[i], "bb_lo": bb_lo[i],
         "bb_pctb": (price - bb_lo[i]) / (bb_up[i] - bb_lo[i]) if bb_up[i] > bb_lo[i] else None,
         "stoch_k": stoch_k[i], "stoch_d": stoch_d[i],
-        "adx": adx_v[i], "plus_di": pdi[i], "minus_di": mdi[i],
+        "adx": adx_v[i], "adx_prev": adx_v[i - 1], "plus_di": pdi[i], "minus_di": mdi[i],
         "cci": cci_v[i], "williams_r": wr[i],
     }
 
@@ -748,7 +858,11 @@ def analyse(bars: list[Bar]) -> dict:
     signal = side if conf >= MIN_CONF and a > 0 else 0
     patterns = candlestick_patterns(bars)
     strategies = score_strategies(bars, ind, patterns) if a > 0 else []
+    h1_bars = aggregate_15m_to_h1(bars)
+    higher_tf_context = summarise_higher_timeframe(h1_bars)
+    playbook_skills = score_playbook_skills(bars, ind, patterns, higher_tf_context) if a > 0 else []
     plans = {"BUY": scalp_plan(price, a, 1), "SELL": scalp_plan(price, a, -1)} if a > 0 else {}
+    candle_quality = candlestick_quality_context(bars, patterns, levels, higher_tf_context, plans, a)
     plan = plans.get("BUY" if signal > 0 else "SELL") if signal else None
     now = datetime.now(timezone.utc)
 
@@ -770,7 +884,10 @@ def analyse(bars: list[Bar]) -> dict:
         "session": session(now),
         "candle_shapes": [candle_shape(b) for b in bars[-4:]],
         "candlestick_patterns": patterns,
+        "candlestick_quality": candle_quality,
         "levels": levels,
+        "higher_timeframe_context": higher_tf_context,
+        "playbook_skills": playbook_skills,
         "nearest_resistance": nearest_level(levels, price, "above"),
         "nearest_support": nearest_level(levels, price, "below"),
         "strategies": strategies,
@@ -882,11 +999,25 @@ def format_ai_message(s: dict, decision: dict) -> str:
     lines.append("Candle patterns: " + ("; ".join(
         f"{p['name']} ({p['direction']})" if p['direction'] != "neutral" else p['name']
         for p in patterns[:4]) if patterns else "none detected"))
+    h1 = s.get("higher_timeframe_context") or {}
+    if h1.get("available"):
+        lines.append(f"H1 context (aggregated from M15): {h1.get('trend', 'mixed')} · {h1.get('bars', 0)} complete bars")
+    else:
+        lines.append("H1 context: unavailable (no complete recent hourly aggregate)")
     strategies = s.get("strategies") or []
     if strategies:
         lines.append("Local playbooks (* = heuristic candidate; scores are not probabilities): " + "; ".join(
             f"{x['name']} {x['direction']} {x['score']}/5" + ("*" if x.get("triggered") else "")
             for x in strategies))
+    skill_readings = sorted(s.get("playbook_skills") or [],
+                            key=lambda x: (bool(x.get("triggered")), x.get("score", 0)), reverse=True)
+    active_skills = [x for x in skill_readings if x.get("direction") != "none"][:3]
+    if active_skills:
+        lines.append("Archive-inspired skills (* = local chart trigger; checks are not probabilities): " + "; ".join(
+            f"{x['id']} {x['name']} {x['direction']} {x['score']}/{x['score_out_of']}" +
+            ("*" if x.get("triggered") else "") for x in active_skills))
+    else:
+        lines.append("Archive-inspired skills: no local chart candidate; Kimi still reviews the OHLC.")
     lines += [
         f"Kimi reason: {decision['reason']}",
         "",

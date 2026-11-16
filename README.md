@@ -16,20 +16,25 @@ signals independently; never treat the AI's explanation as proof of an edge.
    after its close plus a two-minute finalization buffer. The feed is live
    provider data, but candles are not a live bid/ask quote and can be revised.
 2. **Local chart analysis.** It calculates EMA, RSI, ATR, MACD, Bollinger bands,
-   Stochastic, ADX/DI, CCI, Williams %R, swing/range levels, and selected named
-   candle observations: engulfing, rejection, inside/outside bars, doji,
-   morning/evening stars, and strong closes.
-3. **Five independent playbooks.** `trend_pullback`, `breakout`,
-   `mean_reversion`, `momentum_macd`, and `range_fade` each receive a 0–5
-   heuristic score and direction. Scores are not probabilities. Kimi receives
-   all five scores, the recent closed OHLC candles, the named patterns, the
-   indicator snapshot, session information, and local cost plans.
-4. **Kimi selects the final verdict.** The revised prompt evaluates each
-   playbook on its own trigger. A single coherent setup may qualify; it does
-   not demand that every indicator or multiple strategies agree. Indicator
-   agreement, volatility, candle patterns, and session are weighed as evidence,
-   not blindly counted as independent confirmations. The legacy `MIN_CONF`
-   confluence result is not passed to Kimi as a veto or decision gate.
+   Stochastic, ADX/DI, CCI, Williams %R, swing/range levels, and named closed-bar
+   candle observations including engulfing, hammer/takuri, shooting star,
+   dragonfly/gravestone doji, piercing/dark-cloud, tweezer, harami, stars,
+   soldiers/crows, rejection, inside/outside bars, doji, and strong closes.
+3. **Two evidence layers.** The original families—`trend_pullback`, `breakout`,
+   `mean_reversion`, `momentum_macd`, and `range_fade`—retain their 0–5 heuristic
+   scores. The archive-inspired skill checks add S1/S2/S3/S4/S5/S6/S9/S20/S23/S24
+   evidence: trend pullback, close-confirmed breakout, momentum continuation,
+   range fade, exhaustion, EMA ribbon, divergence at structure, false break / sweep,
+   and Fibonacci pullback. Scores and `triggered` flags are evidence, not
+   probabilities or trade approvals. Complete H1 context is aggregated from the
+   same live closed M15 candles; no extra provider request is made.
+4. **Kimi selects the signal and skill.** Kimi receives both evidence layers,
+   recent closed OHLC, named candle patterns, candle-quality context, H1 context
+   when enough complete bars exist, session, and local cost plans. It must verify
+   the setup from the chart and choose BUY, SELL, or STAND ASIDE plus the leading
+   skill. Local rules do not make the final decision, and Kimi need not require
+   unrelated strategies to agree. The legacy `MIN_CONF` result is not passed as
+   a veto or decision gate.
 5. **Local risk veto.** For BUY/SELL, the code calculates ATR-based reference
    stop/target levels and spread-adjusted reward:risk. If the cost gate fails,
    Telegram labels it `NO TRADE (COST FILTER)` and shows Kimi's original
@@ -121,20 +126,26 @@ claiming delivery.
 ## Limitations
 
 - Twelve Data OHLC is not necessarily your broker's price. The bot has no live
-  quote, order book, measured spread, economic calendar, position state, or
-  execution latency model.
+  bid/ask, order book, measured spread, economic calendar, tick-volume
+  confirmation, correlated-market feed, position state, or execution latency
+  model. The optional H1 view is aggregated from M15; there is no direct H4/D1
+  feed, and a short history may leave H1 unavailable.
 - A Telegram alert is not an order. Stop/target levels are based on the last
   closed candle and can differ from an executable entry.
-- Candle-pattern names and playbook scores are heuristics. Kimi can misread the
-  context, invent a rationale, or change its answer for the same data.
-- The historic report in `research/backtest_report.md` evaluates an older
-  deterministic rule set, **not Kimi or this redesigned prompt**. It is not
+- Candle-pattern labels, archive-derived skill checks, and playbook scores are
+  heuristics. They are not probabilities or validated edges. Kimi can misread
+  the context, invent a rationale, or change its answer for the same data.
+- There is no backtest of Kimi's decisions or the added archive-derived skills.
+  The historic report in `research/backtest_report.md` evaluates an older
+  deterministic rule set, **not Kimi or this redesigned prompt**, and is not
   evidence of live performance.
 
 ## Files
 
 - `goldbot/engine.py`: live data validation, indicators, patterns, strategy
-  scoring, local risk plans, Telegram formatting, and orchestration.
+  scoring, M15-to-H1 aggregation, local risk plans, Telegram formatting, and orchestration.
+- `goldbot/playbook.py`: archive-inspired skill checklists and candle-quality
+  evidence; this module never chooses or vetoes Kimi's signal.
 - `goldbot/kimi_brain.py`: Kimi prompt, request handling, snapshot, and response
   validation.
 - `goldbot/__main__.py`: `python -m goldbot` entry point.

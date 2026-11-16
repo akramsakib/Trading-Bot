@@ -41,9 +41,12 @@ class PipelineTest(unittest.TestCase):
                 # The scalp context the AI is asked to reason about.
                 for group in ('trend', 'momentum', 'volatility', 'levels', 'session',
                               'cost_and_plan', 'local_strategy_scores',
-                              'candlestick_patterns_on_latest_bars'):
+                              'candlestick_patterns_on_latest_bars',
+                              'candlestick_quality_checks', 'higher_timeframe_h1_context',
+                              'archive_playbook_skills'):
                     self.assertIn(group, snapshot)
                 self.assertEqual(len(snapshot['local_strategy_scores']), 5)
+                self.assertEqual(len(snapshot['archive_playbook_skills']), 9)
                 self.assertIn('plan_if_buy', snapshot['cost_and_plan'])
                 self.assertIn('lower_timeframe_5min', snapshot)
                 self.assertIn('5-16', payload['messages'][0]['content'])

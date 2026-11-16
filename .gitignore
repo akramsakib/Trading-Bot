@@ -9,3 +9,6 @@ __pycache__/
 .venv/
 venv/
 *.log
+
+# Local Google Drive downloads may contain credentials or private keys.
+google_drive/

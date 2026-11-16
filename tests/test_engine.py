@@ -88,5 +88,54 @@ class AnalysisTests(unittest.TestCase):
         self.assertFalse(bot.send_telegram('hello'))
 
 
+class PlaybookIntegrationTests(unittest.TestCase):
+    def test_h1_aggregation_uses_only_complete_15m_hours(self):
+        start = datetime(2026, 11, 16, 8, 0, tzinfo=timezone.utc)
+        bars = []
+        for i in range(8):
+            dt = start + timedelta(minutes=15 * i)
+            price = 100 + i
+            bars.append(bot.Bar(dt.strftime('%Y-%m-%d %H:%M:%S'), price,
+                                price + 2, price - 1, price + 1))
+        hourly = bot.aggregate_15m_to_h1(bars)
+        self.assertEqual(len(hourly), 2)
+        self.assertEqual(hourly[0].o, bars[0].o)
+        self.assertEqual(hourly[0].h, max(b.h for b in bars[:4]))
+        self.assertEqual(hourly[0].l, min(b.l for b in bars[:4]))
+        self.assertEqual(hourly[0].c, bars[3].c)
+        self.assertFalse(bot.summarise_higher_timeframe(hourly)['available'])
+        # Removing one quarter makes that hour unusable rather than fabricating a bar.
+        self.assertEqual(len(bot.aggregate_15m_to_h1(bars[:3] + bars[4:])), 1)
+
+    def test_swing_levels_keep_newest_confirmed_pivots(self):
+        bars = []
+        for i in range(50):
+            high = 105 if i in range(4, 48, 8) else 101
+            low = 95 if i in range(8, 48, 8) else 99
+            bars.append(bot.Bar(str(i), 100, high, low, 100))
+        levels = bot.swing_levels(bars, len(bars) - 1)
+        self.assertEqual(len(levels), 6)
+        self.assertLessEqual(max(item['bars_ago'] for item in levels), 25)
+
+    def test_liquidity_sweep_skill_is_evidence_not_a_signal(self):
+        bars = [bot.Bar(f'2026-11-16 {i:02d}:00:00', 96, 98, 94, 96)
+                for i in range(24)]
+        bars.append(bot.Bar('2026-11-16 23:00:00', 92, 95, 88, 94))
+        ind = {
+            'price': 94, 'atr': 2, 'ema9': 96, 'ema20': 97, 'ema50': 98,
+            'rsi7': 20, 'rsi14': 25, 'rsi14_series': [50] * len(bars),
+            'adx': 15, 'adx_prev': 14, 'plus_di': 10, 'minus_di': 20,
+            'macd_hist': -0.2, 'macd_hist_1_ago': -0.3,
+            'atr_percentile': 50, 'hi20': 110, 'lo20': 90,
+            'bb_up': 110, 'bb_lo': 90, 'stoch_k': 10, 'levels': [],
+        }
+        skills = bot.score_playbook_skills(bars, ind, [], None)
+        sweep = next(item for item in skills if item['id'] == 'S20/S23')
+        self.assertEqual(sweep['direction'], 'BUY')
+        self.assertTrue(sweep['triggered'])
+        self.assertFalse(sweep['checklist_complete'])  # H1 confirmation is unknown
+        self.assertNotIn('action', sweep)  # Kimi, not this checklist, chooses the verdict
+
+
 if __name__ == '__main__':
     unittest.main()
